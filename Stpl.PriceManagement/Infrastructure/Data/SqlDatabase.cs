@@ -24,13 +24,33 @@ namespace Stpl.PriceManagement.Infrastructure.Data
     public sealed class SqlDatabase
     {
         private readonly DatabaseOptions _options;
+        private readonly Lazy<string> _connectionString;
 
         public SqlDatabase(IOptions<DatabaseOptions> options)
         {
             _options = options.Value;
+            _connectionString = new Lazy<string>(BuildConnectionString);
         }
 
         public SqlConnection CreateConnection()
+        {
+            return new SqlConnection(_connectionString.Value);
+        }
+
+        /// <summary>
+        /// The configured connection string, with the connection behaviour this
+        /// application relies on filled in where the configuration is silent.
+        /// </summary>
+        /// <remarks>
+        /// - Application Name, so a DBA can tell this application's sessions
+        ///   apart on a shared server (sys.dm_exec_sessions.program_name).
+        /// - A connect timeout shorter than the 15 s default, so an unreachable
+        ///   server fails fast instead of holding the request.
+        /// - Idle connection resiliency, so a pooled connection dropped by the
+        ///   network is reconnected quietly rather than surfacing as an error.
+        /// A value set explicitly in the configuration always wins.
+        /// </remarks>
+        private string BuildConnectionString()
         {
             if (string.IsNullOrWhiteSpace(_options.ConnectionString))
             {
@@ -39,7 +59,48 @@ namespace Stpl.PriceManagement.Infrastructure.Data
                     + "(or an environment variable Database__ConnectionString).");
             }
 
-            return new SqlConnection(_options.ConnectionString);
+            var builder = new SqlConnectionStringBuilder(_options.ConnectionString);
+
+            if (!Mentions(_options.ConnectionString, "Application Name", "App"))
+            {
+                builder.ApplicationName = "Stpl.PriceManagement";
+            }
+
+            if (!Mentions(_options.ConnectionString, "Connect Timeout", "Connection Timeout", "Timeout"))
+            {
+                builder.ConnectTimeout = _options.ConnectTimeoutSeconds;
+            }
+
+            if (!Mentions(_options.ConnectionString, "ConnectRetryCount", "Connect Retry Count"))
+            {
+                builder.ConnectRetryCount = 3;
+                builder.ConnectRetryInterval = 2;
+            }
+
+            return builder.ConnectionString;
+        }
+
+        private static bool Mentions(string connectionString, params string[] keywords)
+        {
+            foreach (var part in connectionString.Split(';'))
+            {
+                var equals = part.IndexOf('=');
+                if (equals <= 0)
+                {
+                    continue;
+                }
+
+                var key = part.Substring(0, equals).Trim();
+                foreach (var keyword in keywords)
+                {
+                    if (string.Equals(key, keyword, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         private SqlCommand Procedure(SqlConnection connection, string procedure, Action<SqlParameterCollection> parameters)

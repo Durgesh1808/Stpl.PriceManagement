@@ -61,11 +61,26 @@ namespace Stpl.PriceManagement.Areas.Core.Controllers
             {
                 Describe(model, feature.Error);
 
-                _logger.LogError(
-                    feature.Error,
-                    "Unhandled error shown to a user. RequestId {RequestId}, path {Path}",
-                    model.RequestId,
-                    feature.Path);
+                if (feature.Error is OperationCanceledException && HttpContext.RequestAborted.IsCancellationRequested)
+                {
+                    // The browser went away (a reload, a closed tab) and took the
+                    // request with it. Nothing failed; nobody will see this page.
+                    _logger.LogInformation(
+                        "Request abandoned by the client. RequestId {RequestId}, path {Path}",
+                        model.RequestId,
+                        feature.Path);
+                }
+                else
+                {
+                    var sql = Innermost(feature.Error) as SqlException;
+                    _logger.LogError(
+                        feature.Error,
+                        "Unhandled error shown to a user ({Kind}, SQL error {SqlNumber}). RequestId {RequestId}, path {Path}",
+                        model.FailureKind,
+                        sql?.Number,
+                        model.RequestId,
+                        feature.Path);
+                }
 
                 return View(model);
             }
@@ -75,7 +90,7 @@ namespace Stpl.PriceManagement.Areas.Core.Controllers
         }
 
         /// <summary>Turns an exception into something worth reading, without naming it.</summary>
-        private static void Describe(ErrorViewModel model, Exception error)
+        private static Exception Innermost(Exception error)
         {
             var inner = error;
             while (inner is AggregateException aggregate && aggregate.InnerException != null)
@@ -83,26 +98,96 @@ namespace Stpl.PriceManagement.Areas.Core.Controllers
                 inner = aggregate.InnerException;
             }
 
-            // The database not answering (or answering with a fault) is worth
-            // waiting out and trying again.
-            if (inner is SqlException
-                || inner is TimeoutException
-                || inner is OperationCanceledException)
+            return inner;
+        }
+
+        private static void Describe(ErrorViewModel model, Exception error)
+        {
+            var inner = Innermost(error);
+            var sql = inner as SqlException;
+
+            // Each of these is worth waiting out and trying again, but they are
+            // different problems for whoever reads the log, so they are told
+            // apart - "the database is not answering" for every SqlException
+            // sent people looking for an outage that was really a slow query.
+            if ((sql != null && sql.Number == -2) || inner is TimeoutException)
             {
+                model.FailureKind = "timeout";
                 model.IsServiceDown = true;
                 model.Title = "This is taking longer than it should";
                 model.Explanation =
-                    "The pricing database is not answering at the moment, so this page "
-                    + "could not be loaded. Nothing you have saved has been lost. "
+                    "The pricing database took too long to answer, so this page could "
+                    + "not be loaded. Nothing you have saved has been lost. "
                     + "Wait a moment and try again.";
                 return;
             }
 
+            if (sql != null && sql.Number == 1205)
+            {
+                model.FailureKind = "deadlock";
+                model.IsServiceDown = true;
+                model.Title = "Somebody else was saving at the same moment";
+                model.Explanation =
+                    "This page collided with another change being saved and could not be "
+                    + "loaded. Nothing you have saved has been lost. Try again.";
+                return;
+            }
+
+            if (sql != null && IsConnectionFailure(sql.Number))
+            {
+                model.FailureKind = "connection";
+                model.IsServiceDown = true;
+                model.Title = "The pricing database cannot be reached";
+                model.Explanation =
+                    "The application could not connect to the pricing database, so this "
+                    + "page could not be loaded. Nothing you have saved has been lost. "
+                    + "Wait a moment and try again.";
+                return;
+            }
+
+            if (inner is OperationCanceledException)
+            {
+                model.FailureKind = "cancelled";
+                model.IsServiceDown = true;
+                model.Title = "This is taking longer than it should";
+                model.Explanation =
+                    "The page was stopped before it finished loading. Nothing you have "
+                    + "saved has been lost. Try again.";
+                return;
+            }
+
+            model.FailureKind = sql != null ? "database" : "application";
             model.IsServiceDown = false;
             model.Title = "Something went wrong";
             model.Explanation =
                 "This page could not be shown. The problem has been recorded. "
                 + "If it keeps happening, quote the reference below when you report it.";
+        }
+
+        /// <summary>
+        /// SQL Server / SqlClient error numbers that mean "could not connect or
+        /// log in" rather than "connected, and the query failed".
+        /// </summary>
+        private static bool IsConnectionFailure(int number)
+        {
+            switch (number)
+            {
+                case -1:     // connection error, server not found / not accessible
+                case 2:      // network path / instance not found
+                case 53:     // network path not found
+                case 64:     // network name no longer available
+                case 233:    // no process on the other end of the pipe
+                case 10053:  // connection aborted by the host
+                case 10054:  // connection reset by the remote host
+                case 10060:  // connection attempt timed out
+                case 10061:  // connection refused
+                case 4060:   // cannot open the database
+                case 18456:  // login failed
+                case 18486:  // login locked out
+                    return true;
+                default:
+                    return false;
+            }
         }
 
         /// <summary>A status code with no exception behind it.</summary>

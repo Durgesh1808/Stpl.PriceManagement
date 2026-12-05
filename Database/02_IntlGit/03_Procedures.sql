@@ -20,30 +20,53 @@ BEGIN
     SET NOCOUNT ON;
 
     DECLARE @Fares intlgit.ResolvedFareList;
+    -- The same rows usp_GetAllFares returns, read directly: INSERT ... EXEC
+    -- of a whole table costs two to three times as much as INSERT ... SELECT.
     INSERT INTO @Fares (TourDepartureId, FareBandId, Amount, PreviousAmount)
-    EXEC intlgit.usp_GetAllFares;
+    SELECT df.TourDepartureId, df.FareBandId, df.Amount, df.PreviousAmount
+    FROM intlgit.DepartureFare AS df;
+
+    /*
+        The price matrix for EVERY tour, computed once.
+
+        It used to be read twice straight from fn_PriceMatrix - once for the
+        pending counts, once more for the held counts - and each read is the
+        most expensive thing in the database: every departure, times every
+        occupancy, joined to fares, snapshots, overrides and confirmations.
+        Read once into a temp table, only the columns the counts need, and
+        OPTION (RECOMPILE) so the optimiser sees the real size of @Fares
+        rather than guessing.
+    */
+    SELECT
+        m.TourId, m.TourDepartureId, m.HubIsActive, m.DepartureIsActive,
+        m.IsQueried, m.HasFare, m.IsNewToSite, m.PublishedPrice, m.BaselinePrice
+    INTO #m
+    FROM intlgit.fn_PriceMatrix(NULL, @Fares) AS m
+    WHERE m.HubIsActive = 1
+      AND m.DepartureIsActive = 1
+      AND m.IsQueried = 0
+    OPTION (RECOMPILE);
+
+    CREATE CLUSTERED INDEX IX_m ON #m (TourDepartureId);
 
     DECLARE @Changes TABLE (TourId INT NOT NULL PRIMARY KEY, ChangedRows INT NOT NULL);
 
+    /*
+        A departure counts when none of its cells is blank and at least one
+        priced cell differs from what is live or sent. One GROUP BY per
+        departure rather than a window over every cell followed by DISTINCT.
+    */
     INSERT INTO @Changes (TourId, ChangedRows)
     SELECT changed.TourId, COUNT(*)
     FROM
     (
-        SELECT DISTINCT r.TourId, r.TourDepartureId
-        FROM
-        (
-            SELECT
-                m.TourId, m.TourDepartureId, m.HasFare, m.IsNewToSite,
-                m.PublishedPrice, m.BaselinePrice,
-                BlanksOnDeparture = COUNT(CASE WHEN m.PublishedPrice IS NULL THEN 1 END)
-                    OVER (PARTITION BY m.TourDepartureId)
-            FROM intlgit.fn_PriceMatrix(NULL, @Fares) AS m
-            WHERE m.HubIsActive = 1 AND m.DepartureIsActive = 1
-              AND m.IsQueried = 0
-        ) AS r
-        WHERE r.BlanksOnDeparture = 0
-          AND r.HasFare = 1
-          AND (r.IsNewToSite = 1 OR r.PublishedPrice <> r.BaselinePrice)
+        SELECT m.TourId, m.TourDepartureId
+        FROM #m AS m
+        GROUP BY m.TourId, m.TourDepartureId
+        HAVING COUNT(CASE WHEN m.PublishedPrice IS NULL THEN 1 END) = 0
+           AND COUNT(CASE WHEN m.HasFare = 1
+                           AND (m.IsNewToSite = 1 OR m.PublishedPrice <> m.BaselinePrice)
+                          THEN 1 END) > 0
     ) AS changed
     GROUP BY changed.TourId;
 
@@ -71,11 +94,8 @@ BEGIN
         UNION
 
         SELECT m.TourId, m.TourDepartureId
-        FROM intlgit.fn_PriceMatrix(NULL, @Fares) AS m
-        WHERE m.HubIsActive = 1
-          AND m.DepartureIsActive = 1
-          AND m.IsQueried = 0
-          AND m.HasFare = 1
+        FROM #m AS m
+        WHERE m.HasFare = 1
           AND m.PublishedPrice IS NULL
     ) AS held
     GROUP BY held.TourId;
@@ -136,7 +156,7 @@ BEGIN
               AND td.IsActive = 1
         )
     FROM intlgit.Tour AS t
-        INNER JOIN intlgit.CostBuild AS cb ON cb.TourId = t.TourId
+        LEFT JOIN intlgit.CostBuild AS cb ON cb.TourId = t.TourId
         LEFT JOIN @Changes AS ch ON ch.TourId = t.TourId
         LEFT JOIN @Removals AS rm ON rm.TourId = t.TourId
         LEFT JOIN @Held AS hd ON hd.TourId = t.TourId
@@ -276,14 +296,38 @@ BEGIN
     EXEC intlgit.usp_GetFares @TourId = @TourId;
 
     /*
+        The price matrix for this tour, computed ONCE.
+
+        It used to be read straight from fn_PriceMatrix three times over: once
+        for the change list, once more inside the "does any sibling cell on the
+        departure change?" test (a CTE referenced twice is evaluated twice), and
+        once for the unpriced list. @TourId is a local variable, so the
+        function's (@TourId IS NULL OR th.TourId = @TourId) could not be
+        narrowed to one tour either, and each read went through every departure
+        in the database. On a full database that took close to a minute and
+        timed the Revision page out.
+
+        Materialised into a temp table with OPTION (RECOMPILE), so the optimiser
+        sees the actual @TourId, seeks to this tour's hubs, and everything below
+        reads a few hundred rows instead of re-running the formula.
+    */
+    SELECT
+        m.TourHubId, m.HubCode, m.HubName, m.HubIsActive,
+        m.TourDepartureId, m.DepartureDate, m.DepartureIsActive,
+        m.OccupancyCode, m.OccupancySort, m.HasFare,
+        m.CalculatedPrice, m.PublishedPrice, m.StrikeThrough,
+        m.LivePrice, m.BaselinePrice, m.IsNewToSite, m.HasCondition, m.IsQueried
+    INTO #m
+    FROM intlgit.fn_PriceMatrix(@TourId, @Fares) AS m
+    OPTION (RECOMPILE);
+
+    CREATE CLUSTERED INDEX IX_m ON #m (TourDepartureId);
+
+    /*
         Counted over the whole departure, not the cell, because a departure is
         the unit tech support ticks off and the website table prices one date
         at once. One blank occupancy holds all six - there is no half a
         departure to send, the same consequence a fare query carries.
-
-        A window function rather than a second call to the matrix: the function
-        is the most expensive thing in this procedure and reading it twice to
-        ask one question about it is how a page starts timing out.
     */
     WITH raw AS
     (
@@ -297,7 +341,7 @@ BEGIN
             */
             BlanksOnDeparture = COUNT(CASE WHEN m.PublishedPrice IS NULL OR m.HasFare = 0 THEN 1 END)
                 OVER (PARTITION BY m.TourDepartureId)
-        FROM intlgit.fn_PriceMatrix(@TourId, @Fares) AS m
+        FROM #m AS m
         WHERE m.HubIsActive = 1
           AND m.DepartureIsActive = 1
           -- Held back. The rest of the tour can still go.
@@ -320,6 +364,15 @@ BEGIN
             take the whole change set down with it.
         */
         WHERE r.BlanksOnDeparture = 0
+    ),
+    flagged AS
+    (
+        -- "Any cell on this departure changed", as a window over the rows
+        -- already in hand rather than a second pass over the matrix.
+        SELECT
+            x.*,
+            DepartureChanged = MAX(CAST(x.HasChanged AS INT)) OVER (PARTITION BY x.TourDepartureId)
+        FROM matrix AS x
     )
     SELECT
         pm.HubCode, pm.HubName, pm.DepartureDate, pm.OccupancyCode, pm.OccupancySort,
@@ -331,12 +384,8 @@ BEGIN
                 INNER JOIN intlgit.LivePriceSnapshot AS s ON s.TourDepartureId = td.TourDepartureId
             WHERE td.TourHubId = pm.TourHubId
         ) THEN CAST(1 AS BIT) ELSE CAST(0 AS BIT) END
-    FROM matrix AS pm
-    WHERE EXISTS
-    (
-        SELECT 1 FROM matrix AS sibling
-        WHERE sibling.TourDepartureId = pm.TourDepartureId AND sibling.HasChanged = 1
-    )
+    FROM flagged AS pm
+    WHERE pm.DepartureChanged = 1
     ORDER BY pm.TourHubId, pm.DepartureDate, pm.OccupancySort;
 
     -- Removals still outstanding: on the website, withdrawn, and not already sent.
@@ -423,23 +472,19 @@ BEGIN
         list would send people to chase fares that are already in.
     */
     SELECT
-        h.Code AS HubCode,
-        h.Name AS HubName,
-        td.DepartureDate,
+        m.HubCode,
+        m.HubName,
+        m.DepartureDate,
         BlankCount = COUNT(*),
         CalculatedTotal = SUM(m.CalculatedPrice)
-    FROM intlgit.fn_PriceMatrix(@TourId, @Fares) AS m
-        INNER JOIN intlgit.TourDeparture AS td ON td.TourDepartureId = m.TourDepartureId
-        INNER JOIN intlgit.TourHub AS th ON th.TourHubId = td.TourHubId
-        INNER JOIN intlgit.Hub AS h ON h.HubId = th.HubId
-    WHERE th.TourId = @TourId
-      AND m.HubIsActive = 1
+    FROM #m AS m
+    WHERE m.HubIsActive = 1
       AND m.DepartureIsActive = 1
       AND m.IsQueried = 0
       AND m.HasFare = 1
       AND m.PublishedPrice IS NULL
-    GROUP BY h.Code, h.Name, td.DepartureDate
-    ORDER BY h.Code, td.DepartureDate;
+    GROUP BY m.HubCode, m.HubName, m.DepartureDate
+    ORDER BY m.HubCode, m.DepartureDate;
 END
 GO
 

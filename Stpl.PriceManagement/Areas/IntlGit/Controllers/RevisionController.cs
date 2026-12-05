@@ -83,8 +83,29 @@ namespace Stpl.PriceManagement.Areas.IntlGit.Controllers
                 return Redirect("/IntlGit/Products");
             }
 
-            vm.Pending = await _tours.GetPendingChangesAsync(vm.Code, cancellationToken);
-            vm.HubMaster = await _tours.ListHubsAsync(cancellationToken);
+            /*
+                Everything else the page draws depends only on the tour code, not
+                on each other, so the reads go out together - each on its own
+                pooled connection - and the page waits for the slowest one rather
+                than for the sum of them all.
+            */
+            var pendingTask = _tours.GetPendingChangesAsync(vm.Code, cancellationToken);
+            var hubsTask = _tours.ListHubsAsync(cancellationToken);
+            var queriesTask = _tours.GetFareQueriesAsync(vm.Code, cancellationToken);
+            var historyTask = _changeSets.GetTourHistoryAsync(vm.Code, cancellationToken);
+            var versionsTask = _tours.GetVersionHistoryAsync(vm.Code, cancellationToken);
+            var activityTask = _tours.GetActivityAsync(vm.Code, cancellationToken);
+
+            // Only the product team acts on an open request, so only they pay
+            // for the extra call.
+            var requestsTask = _user.IsProductExecutive
+                ? _tours.ListFareRequestsAsync(cancellationToken)
+                : Task.FromResult<IReadOnlyList<FareRequestResponse>>(null);
+
+            await Task.WhenAll(pendingTask, hubsTask, queriesTask, historyTask, versionsTask, activityTask, requestsTask);
+
+            vm.Pending = await pendingTask;
+            vm.HubMaster = await hubsTask;
             vm.Permissions = _user.PermissionsFor(vm.Edit);
 
             // A departure with no airfare has no price, so it cannot go to the
@@ -96,13 +117,13 @@ namespace Stpl.PriceManagement.Areas.IntlGit.Controllers
             vm.UnconfirmedDepartures = UnconfirmedPrices.DepartureCount(vm.Revision);
 
             // Open queries, for the panel. The grid reads IsQueried off the cells.
-            vm.FareQueries = await _tours.GetFareQueriesAsync(vm.Code, cancellationToken);
+            vm.FareQueries = await queriesTask;
 
-            vm.History = await _changeSets.GetTourHistoryAsync(vm.Code, cancellationToken);
+            vm.History = await historyTask;
 
             // Which of those versions can be opened in full (only versions
             // promoted since snapshots existed have a photograph).
-            var versions = await _tours.GetVersionHistoryAsync(vm.Code, cancellationToken);
+            var versions = await versionsTask;
             var snapshots = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
             foreach (var version in versions)
             {
@@ -111,14 +132,12 @@ namespace Stpl.PriceManagement.Areas.IntlGit.Controllers
 
             vm.VersionSnapshots = snapshots;
 
-            vm.Activity = await _tours.GetActivityAsync(vm.Code, cancellationToken);
+            vm.Activity = await activityTask;
             vm.Sessions = GroupActivity(vm.Activity);
 
-            // Only the product team acts on an open request, so only they pay
-            // for the extra call.
-            if (_user.IsProductExecutive)
+            var requests = await requestsTask;
+            if (requests != null)
             {
-                var requests = await _tours.ListFareRequestsAsync(cancellationToken);
                 var mine = requests.FirstOrDefault(r =>
                     string.Equals(r.TourCode, vm.Code, StringComparison.OrdinalIgnoreCase));
 

@@ -54,8 +54,6 @@ namespace Stpl.PriceManagement.Areas.IntlGit.Controllers
                 Size = size
             };
 
-            var tours = await _tours.ListToursAsync(cancellationToken);
-
             /*
                 What tech support is doing with each tour - one call for the
                 whole list, and fault-tolerant: if it cannot be read every tour
@@ -63,8 +61,16 @@ namespace Stpl.PriceManagement.Areas.IntlGit.Controllers
 
                 usp_GetChangeSetsByTour returns applied AND unapplied sets, so
                 "in flight" is filtered here.
+
+                The two reads are independent, so they go out together and the
+                page waits for the slower one, not both back to back.
             */
-            var changeSets = await _changeSets.GetByTourAsync(cancellationToken);
+            var toursTask = _tours.ListToursAsync(cancellationToken);
+            var changeSetsTask = _changeSets.GetByTourAsync(cancellationToken);
+            await Task.WhenAll(toursTask, changeSetsTask);
+
+            var tours = await toursTask;
+            var changeSets = await changeSetsTask;
 
             var inFlight = changeSets
                 .Where(s => !s.IsApplied)

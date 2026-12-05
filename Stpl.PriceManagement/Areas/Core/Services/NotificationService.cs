@@ -30,6 +30,9 @@ namespace Stpl.PriceManagement.Areas.Core.Services
         /// </summary>
         private const int ListLimit = 100;
 
+        /// <summary>The most the bell may add to any page's load time.</summary>
+        private static readonly TimeSpan BellTimeout = TimeSpan.FromSeconds(3);
+
         private readonly INotificationRepository _notifications;
         private readonly ILogger<NotificationService> _logger;
 
@@ -60,14 +63,20 @@ namespace Stpl.PriceManagement.Areas.Core.Services
         /// </remarks>
         public async Task<int> CountUnreadAsync(int userId, CancellationToken cancellationToken)
         {
-            try
+            // The bell is drawn on every page, so it gets a short leash: a slow
+            // database costs the badge after a few seconds, never the page.
+            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
-                return await _notifications.CountUnreadAsync(userId, cancellationToken);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "The unread notification count could not be fetched.");
-                return 0;
+                timeout.CancelAfter(BellTimeout);
+                try
+                {
+                    return await _notifications.CountUnreadAsync(userId, timeout.Token);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "The unread notification count could not be fetched.");
+                    return 0;
+                }
             }
         }
 

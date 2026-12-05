@@ -273,6 +273,11 @@ BEGIN
         CONSTRAINT FK_LivePriceSnapshot_Occupancy FOREIGN KEY (OccupancyId)     REFERENCES intlgit.Occupancy (OccupancyId),
         CONSTRAINT CK_LivePriceSnapshot_Price     CHECK (Price >= 0)
     );
+
+    -- The "live twin price" lookups; also covers the foreign key to Occupancy.
+    CREATE NONCLUSTERED INDEX IX_LivePriceSnapshot_Occupancy
+        ON intlgit.LivePriceSnapshot (OccupancyId)
+        INCLUDE (Price);
 END
 GO
 
@@ -345,9 +350,11 @@ BEGIN
         CONSTRAINT CK_DepartureFare_Amount CHECK (Amount IS NULL OR Amount >= 0)
     );
 
+    -- Amount in the key for "awaiting fares" (TourId = x AND Amount IS NULL);
+    -- PreviousAmount included because usp_GetFares reads it on every Revision load.
     CREATE NONCLUSTERED INDEX IX_DepartureFare_Tour
-        ON intlgit.DepartureFare (TourId)
-        INCLUDE (TourDepartureId, FareBandId, Amount);
+        ON intlgit.DepartureFare (TourId, Amount)
+        INCLUDE (TourDepartureId, FareBandId, PreviousAmount);
 END
 GO
 

@@ -152,7 +152,13 @@
                and so it sits in the same corner on all of them. *@
                 <div class="topbar__right">
                     @RenderSection("TopBarActions", required: false)
-                    <partial name="_NotificationBell" />
+                    @* A page can opt out of the bell's database call by setting
+                       ViewData["NoDatabase"] - the error page does, because the
+                       commonest reason to be on it is a database not answering. *@
+                    @if (!(ViewData["NoDatabase"] is bool noDatabase && noDatabase))
+                    {
+                        <partial name="_NotificationBell" />
+                    }
                 </div>
             </div>
 

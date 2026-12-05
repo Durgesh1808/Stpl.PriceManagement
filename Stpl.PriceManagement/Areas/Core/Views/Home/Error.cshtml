@@ -1,6 +1,11 @@
 @model ErrorViewModel
 @{
     ViewData["Title"] = Model.Title;
+
+    // No notification bell here: rendering it calls the database, and the
+    // commonest reason to be on this page is the database not answering. A
+    // slow or failing error page is what turns an error into a blank screen.
+    ViewData["NoDatabase"] = true;
 }
 
 @*

@@ -15,6 +15,12 @@ namespace Stpl.PriceManagement.Areas.Core.ViewModels
         /// <summary>True where waiting and trying again is the sensible response.</summary>
         public bool IsServiceDown { get; set; }
 
+        /// <summary>
+        /// For the log, not the screen: timeout, deadlock, connection, cancelled,
+        /// database or application.
+        /// </summary>
+        public string FailureKind { get; set; }
+
         /// <summary>Where "try again" points. Null when there is nowhere to send them.</summary>
         public string ReturnPath { get; set; }
     }
