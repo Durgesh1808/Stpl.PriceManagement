@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
@@ -28,6 +29,13 @@ namespace Stpl.PriceManagement
     /// </summary>
     public static class Program
     {
+        /// <summary>
+        /// Most fields one form post may carry. Sized for the revision grid's
+        /// "Save all hubs" (about 16 fields per departure, every hub at once)
+        /// with room for far larger tours than any priced today.
+        /// </summary>
+        private const int GridFormFieldLimit = 20000;
+
         public static async Task<int> Main(string[] args)
         {
             var builder = WebApplication.CreateBuilder(args);
@@ -64,6 +72,23 @@ namespace Stpl.PriceManagement
             builder.Services.AddControllersWithViews(options =>
             {
                 options.Filters.Add(new AutoValidateAntiforgeryTokenAttribute());
+
+                // See GridFormFieldLimit below: the Price dictionary alone is
+                // six entries per departure across every hub.
+                options.MaxModelBindingCollectionSize = GridFormFieldLimit;
+            });
+
+            /*
+                "Save all hubs" posts every hub's grid in one form: per departure
+                3 fares, 6 prices, a flight note and up to 6 "conditions apply"
+                boxes. A tour with 11 hubs of 10 departures is over 1,100 fields,
+                and ASP.NET Core refuses any form with more than 1,024 - the
+                antiforgery check could not read the body, the save never ran,
+                and the user got "Something went wrong" on /Revision/HubGrid.
+            */
+            builder.Services.Configure<FormOptions>(options =>
+            {
+                options.ValueCountLimit = GridFormFieldLimit;
             });
 
             /*
